@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "projectionMode": "orthogonal",
+  "isOrthogonal": 1,
+  "translateX": 0.015,
+  "translateY": -0.2250000000000001,
+  "scale": 4,
+  "rotationQuaternion": [
+    0.5,
+    0.7129521417807785,
+    0,
+    0.5
+  ]
+}

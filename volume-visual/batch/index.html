@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Volume Batch Renderer</title>
+<style>
+  :root {
+    color-scheme: light;
+    font-family: "Segoe UI", sans-serif;
+    background: #f6f7f8;
+    color: #1f2933;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    background:
+      radial-gradient(circle at top, rgba(12, 35, 64, 0.08), transparent 42%),
+      linear-gradient(180deg, #fbfcfd 0%, #eef2f6 100%);
+  }
+
+  main {
+    width: min(92vw, 1200px);
+    display: grid;
+    gap: 16px;
+    justify-items: center;
+  }
+
+  #status {
+    width: min(92vw, 960px);
+    min-height: 2.5rem;
+    padding: 12px 16px;
+    border: 1px solid rgba(12, 35, 64, 0.12);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.9);
+    box-shadow: 0 10px 24px rgba(31, 41, 51, 0.08);
+    font-size: 14px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+  }
+
+  #webgl_volume {
+    width: min(90vw, 960px);
+    height: auto;
+    border-radius: 18px;
+    background: #ffffff;
+    box-shadow: 0 22px 44px rgba(12, 35, 64, 0.14);
+  }
+</style>
+</head>
+<body>
+<main>
+  <pre id="status">Renderer booting...</pre>
+  <canvas id="webgl_volume" width="512" height="512"></canvas>
+</main>
+
+<script id="BackFace_VertexShader" type="x-shader/x-vertex">#version 300 es
+precision highp float;
+precision highp int;
+layout(location = 0) in vec4 vVertex;
+layout(location = 1) in vec3 texCord;
+out vec3 texCordforFrag;
+out float depth;
+uniform mat4 ctMatrix;
+void main() {
+    vec4 pos = vVertex;
+    gl_Position = ctMatrix * pos;
+    texCordforFrag = texCord;
+}
+</script>
+
+<script id="BackFace_FragmentShader" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+in vec3 texCordforFrag;
+in float depth;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(texCordforFrag, 1.0);
+}
+</script>
+
+<script id="vol_vertexShader" type="x-shader/x-vertex">#version 300 es
+precision highp float;
+layout(location = 0) in vec4 vVertex;
+layout(location = 1) in vec3 texCord;
+out vec3 texCordforFrag;
+out vec4 fragCoord;
+uniform mat4 ctMatrix;
+void main() {
+    vec4 pos = vVertex;
+    gl_Position = ctMatrix * pos;
+    texCordforFrag = texCord;
+}
+</script>
+
+<script id="vol_fragmentShader" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp sampler2D;
+precision highp sampler3D;
+
+uniform sampler2D backFaceTexture;
+uniform sampler2D depthTexture;
+uniform sampler3D volumeTexture;
+uniform sampler2D transferFunc;
+uniform float diffuse_density;
+uniform float ambient_density;
+uniform float shiness_density;
+uniform float specular_density;
+uniform float constrast_ratio;
+uniform float refSampleRate;
+uniform float sampleRate;
+uniform float volSizeX;
+uniform float volSizeY;
+uniform float volSizeZ;
+uniform float slice_X_min;
+uniform float slice_Y_min;
+uniform float slice_Z_min;
+uniform float slice_X;
+uniform float slice_Y;
+uniform float slice_Z;
+uniform mat4 scale_Matrix;
+uniform mat4 inverseMVmatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projectMatrix;
+uniform vec2 viewportSize;
+uniform int IsOrthogonal;
+
+in vec3 texCordforFrag;
+out vec4 fragColor;
+in vec4 fragCoord;
+
+vec3 dirtXYZ;
+
+const vec4 lightPos = vec4(0.0, 0.0, 0.0, 1.0);
+
+struct Light {
+    float ambient_diffuse;
+    float specular;
+};
+
+vec3 getNormal(vec3 texPosition) {
+    vec3 gradient;
+    gradient.x = texture(volumeTexture, texPosition.xyz + vec3(dirtXYZ.x, 0, 0)).r - texture(volumeTexture, texPosition.xyz + vec3(-dirtXYZ.x, 0, 0)).r;
+    gradient.y = texture(volumeTexture, texPosition.xyz + vec3(0, dirtXYZ.y, 0)).r - texture(volumeTexture, texPosition.xyz + vec3(0, -dirtXYZ.y, 0)).r;
+    gradient.z = texture(volumeTexture, texPosition.xyz + vec3(0, 0, dirtXYZ.z)).r - texture(volumeTexture, texPosition.xyz + vec3(0, 0, -dirtXYZ.z)).r;
+    return gradient;
+}
+
+Light getLight(vec3 normal, vec3 lightDir, vec3 rayDir) {
+    Light light;
+    float magnitude;
+    if (length(normal) > 0.0) {
+        magnitude = length(normal) * length(normal);
+        magnitude = pow(2.0, magnitude);
+        magnitude = 1.0;
+        normal = normalize(normal);
+    }
+    float ambient = ambient_density * 1.0;
+    float diffuse = max(dot(lightDir, normal), dot(lightDir, -normal)) * diffuse_density * magnitude;
+    vec3 H = normalize(-rayDir + lightDir);
+    float DotHV = max(dot(H, normal), dot(H, -normal));
+    float specular = 0.0;
+    if (DotHV > 0.0) {
+        specular = 1.0 * specular_density * pow(DotHV, shiness_density) * magnitude;
+    }
+    light.ambient_diffuse = ambient + diffuse;
+    light.specular = specular;
+    float alphaOffset = 1.0 * constrast_ratio;
+    if (constrast_ratio > 0.0) {
+        light.ambient_diffuse = light.ambient_diffuse * smoothstep(0.0, alphaOffset, light.ambient_diffuse);
+        light.specular = light.specular * smoothstep(0.0, alphaOffset, light.specular);
+    }
+    return light;
+}
+
+void main() {
+    vec2 fragCord = gl_FragCoord.xy - 0.5;
+    fragCord.xy = fragCord.xy / viewportSize;
+    vec4 color = texture(backFaceTexture, fragCord);
+    vec3 entryTex = color.xyz;
+    vec3 exitTex = texCordforFrag;
+    vec3 eye_Tex;
+    float enterDepth;
+    float exitDepth;
+    vec3 rayDir;
+    vec3 start;
+    vec3 normal;
+    vec3 lightDir;
+
+    float maxVolSize = volSizeX > volSizeY ? volSizeX : volSizeY;
+    maxVolSize = maxVolSize > volSizeZ ? maxVolSize : volSizeZ;
+
+    float ratioX = maxVolSize / volSizeX;
+    float ratioY = maxVolSize / volSizeY;
+    float ratioZ = maxVolSize / volSizeZ;
+
+    dirtXYZ = vec3(1.5 / volSizeX, 1.5 / volSizeY, 1.5 / volSizeZ);
+
+    if (IsOrthogonal == 1) {
+        rayDir = normalize(vec3(0.0, 0.0, -1.0));
+        rayDir = (inverseMVmatrix * vec4(rayDir, 0.0)).xyz;
+        eye_Tex = texCordforFrag - rayDir;
+    } else {
+        vec4 eye_Pos = vec4(0.0, 0.0, 0.0, 1.0);
+        vec3 rev_eyePos = (inverseMVmatrix * eye_Pos).xyz;
+        rev_eyePos.x = rev_eyePos.x * ratioX;
+        rev_eyePos.y = rev_eyePos.y * ratioY;
+        rev_eyePos.z = rev_eyePos.z * ratioZ;
+        rev_eyePos = rev_eyePos + vec3(0.5 * ratioX, 0.5 * ratioY, 0.5 * ratioZ);
+        eye_Tex = rev_eyePos;
+        rayDir = texCordforFrag - rev_eyePos;
+        normalize(rayDir);
+    }
+
+    if (color.a != 1.0) {
+        entryTex = eye_Tex;
+    }
+
+    float sampleNum = sampleRate / refSampleRate;
+    vec3 dirt_tex = (exitTex - entryTex) / sampleNum;
+    vec4 accumulated_color = vec4(0.0, 0.0, 0.0, 0.0);
+    vec4 transferColor = vec4(0.0, 0.0, 0.0, 0.0);
+
+    vec3 LightDir[4];
+    LightDir[0] = normalize(vec3(1.0, 1.0, 1.0));
+    LightDir[1] = normalize(vec3(1.0, 0.0, 0.0));
+    LightDir[2] = normalize(vec3(0.0, 1.0, 0.0));
+    LightDir[3] = normalize(vec3(0.0, 0.0, 1.0));
+
+    vec4 eye_lightPos = lightPos;
+    lightDir = normalize(vec3(1.0, 1.0, 1.0));
+
+    float ambient_diffuse;
+    float specular;
+    Light light;
+    Light oneLight;
+    float step = 0.0;
+    float dirtstep = 1.0;
+
+    float depth = texture(depthTexture, fragCord).r;
+    if (color.a == 1.0) {
+        enterDepth = depth;
+    }
+
+    exitDepth = gl_FragCoord.z;
+    float A = projectMatrix[2][2];
+    float B = projectMatrix[3][2];
+    float ndc_exitDepth = exitDepth * 2.0 - 1.0;
+    float ndc_enterDepth = enterDepth * 2.0 - 1.0;
+
+    float eye_exit = B / (A + ndc_exitDepth);
+    float eye_enter = B / (A + ndc_enterDepth);
+    float dirt_eyeZ = (eye_exit - eye_enter) / sampleNum;
+    float cur_eyeZ = eye_enter;
+    float total_eyeZ = 0.0;
+
+    float dirtDepth = (exitDepth - enterDepth) / sampleNum;
+    float totalDepth = 0.0;
+    float depth_num = 0.0;
+
+    float markDepth;
+    while (step < sampleNum && accumulated_color.a < 1.0) {
+        start = entryTex + (dirt_tex * step);
+
+        if (start.x <= slice_X_min || start.x >= slice_X) {
+            step += dirtstep;
+            enterDepth += dirtDepth;
+            cur_eyeZ += dirt_eyeZ;
+            continue;
+        }
+        if (start.y <= slice_Y_min || start.y >= slice_Y) {
+            step += dirtstep;
+            enterDepth += dirtDepth;
+            cur_eyeZ += dirt_eyeZ;
+            continue;
+        }
+        if (start.z <= slice_Z_min || start.z >= slice_Z) {
+            step += dirtstep;
+            enterDepth += dirtDepth;
+            cur_eyeZ += dirt_eyeZ;
+            continue;
+        }
+
+        totalDepth += enterDepth;
+        total_eyeZ += cur_eyeZ;
+        depth_num += 1.0;
+        normal = getNormal(start);
+        if (length(normal) == 0.0) {
+            step += dirtstep;
+            enterDepth += dirtDepth;
+            continue;
+        }
+
+        light = getLight(normal, lightDir, rayDir);
+        specular = 0.0;
+        ambient_diffuse = 0.0;
+        for (int i = 0; i < 1; i++) {
+            oneLight = getLight(normal, LightDir[i], rayDir);
+            ambient_diffuse += oneLight.ambient_diffuse;
+            specular += oneLight.specular;
+        }
+        ambient_diffuse = light.ambient_diffuse;
+
+        vec4 sliceColor = texture(volumeTexture, start);
+        transferColor = texture(transferFunc, vec2(sliceColor.r, 0.0));
+        float alphaOffset = 0.05 * constrast_ratio;
+        if (constrast_ratio > 0.0) {
+            transferColor.a = transferColor.a * smoothstep(0.0, alphaOffset, transferColor.a);
+        }
+        transferColor.rgb = transferColor.rgb * ambient_diffuse + transferColor.a * specular;
+        accumulated_color.xyz = accumulated_color.xyz + (1.0 - accumulated_color.a) * transferColor.xyz;
+        accumulated_color.a = accumulated_color.a + (1.0 - accumulated_color.a) * transferColor.a;
+        step += dirtstep;
+        enterDepth += dirtDepth;
+        cur_eyeZ += dirt_eyeZ;
+    }
+
+    float average_eye_Z = 0.0;
+    if (depth_num > 0.0) {
+        markDepth = totalDepth / depth_num;
+        average_eye_Z = total_eyeZ / depth_num;
+        if (IsOrthogonal == 0) {
+            markDepth = ((B / average_eye_Z - A) + 1.0) * 0.5;
+        }
+    }
+    if (color.a == 1.0) {
+        gl_FragDepth = markDepth;
+    } else {
+        gl_FragDepth = exitDepth;
+    }
+
+    fragColor = min(accumulated_color, vec4(1.0));
+}
+</script>
+
+<script src="../js/initShaders.js"></script>
+<script src="../js/MV.js"></script>
+<script src="../js/trackball.js"></script>
+<script src="batch-renderer.js"></script>
+</body>
+</html>

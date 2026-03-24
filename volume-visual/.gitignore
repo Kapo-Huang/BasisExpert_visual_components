@@ -1,0 +1,9 @@
+# Exclude large files (>100MB) - to be sent manually if needed
+# *.zip
+# *.npy
+# volume/volume.dat
+# volume/H2.dat
+*.dat
+.render_tasks/
+__pycache__/
+*.pyc
